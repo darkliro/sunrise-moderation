@@ -1,0 +1,31 @@
+name = "sunrise-moderation"
+summary = "LiteBans-compatible moderation for Sunrise with bans, mutes, warns, kicks and per-player history."
+description = """
+Clean-room moderation plugin for Sunrise servers, compatible with LiteBans-style workflows.
+
+## Features
+
+- Permanent and temporary bans (`/ban`, `/tempban`, `/unban`)
+- Permanent and temporary mutes (`/mute`, `/tempmute`, `/unmute`)
+- Warnings and kicks (`/warn`, `/kick`)
+- Per-player audit trail (`/history <player>`)
+- Duration parser supporting `s`, `m`, `h`, `d`, `w`, composite durations and `perm`
+- Thread-safe in-memory state persisted through the SDK `ConfigStore`
+- `ModerationService` exported via `ServiceRegistry` for other plugins (`is_banned`, `is_muted`)
+- Permission nodes `sunrise.mod.{ban,mute,warn,kick,history,admin}`
+
+## Requirements
+
+- Sunrise server with Plugin SDK 8.x (API 0.2)
+- Server side plugin
+"""
+authors = ["darkliro"]
+license = "MIT"
+homepage = "https://github.com/darkliro/sunrise-moderation"
+issues = "https://github.com/darkliro/sunrise-moderation/issues"
+icon = "icon.png"
+categories = ["management", "social"]
+
+[[screenshots]]
+path = "overview.png"
+caption = "sunrise-moderation overview"
