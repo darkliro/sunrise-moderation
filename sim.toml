@@ -1,0 +1,97 @@
+plugin_type = "SunriseModerationPlugin"
+
+[[cases]]
+name = "lifecycle_and_ban_flow"
+actions = [
+    "join Admin",
+    "grant_perm Admin sunrise.mod.admin",
+    "join Griefer",
+    "cmd Admin /ban Griefer griefing",
+    "assert_msg Banned Griefer by Admin: griefing",
+    "cmd Admin /history Griefer",
+    "assert_msg 1 entries",
+    "cmd Admin /unban Griefer appeal",
+    "assert_msg Unbanned Griefer by Admin: appeal",
+    "cmd Admin /history Griefer",
+    "assert_msg revoked by Admin: appeal",
+    "quit Admin",
+    "quit Griefer",
+]
+
+[[cases]]
+name = "tempban_mute_warn_kick_and_reload"
+actions = [
+    "join Admin",
+    "grant_perm Admin sunrise.mod.admin",
+    "join Griefer",
+    "join Victim",
+    "cmd Admin /tempban Griefer 10m cooldown",
+    "assert_msg Banned Griefer for 10m by Admin: cooldown",
+    "cmd Admin /unban Griefer",
+    "assert_msg Unbanned Griefer by Admin: No reason given",
+    "cmd Admin /mute Griefer spam",
+    "assert_msg Muted Griefer by Admin: spam",
+    "cmd Admin /unmute Griefer appeal",
+    "assert_msg Unmuted Griefer by Admin: appeal",
+    "cmd Admin /tempmute Griefer 1h caps",
+    "assert_msg Muted Griefer for 1h by Admin: caps",
+    "cmd Admin /unmute Griefer",
+    "cmd Admin /warn Griefer rude",
+    "assert_msg Warned Griefer by Admin: rude",
+    "cmd Admin /kick Victim afk",
+    "assert_msg Kicked Victim by Admin: afk",
+    "cmd Admin /history Griefer",
+    "assert_msg 4 entries",
+    "reload",
+    "cmd Admin /history Griefer",
+    "assert_msg 4 entries",
+    "quit Admin",
+    "quit Griefer",
+    "quit Victim",
+]
+
+[[cases]]
+name = "permission_denials"
+actions = [
+    "join Newbie",
+    "join Griefer",
+    "deny_perm Newbie sunrise.mod.ban",
+    "deny_perm Newbie sunrise.mod.mute",
+    "deny_perm Newbie sunrise.mod.warn",
+    "deny_perm Newbie sunrise.mod.kick",
+    "deny_perm Newbie sunrise.mod.history",
+    "deny_perm Newbie sunrise.mod.admin",
+    "assert_perm Newbie sunrise.mod.ban false",
+    "assert_perm Newbie sunrise.mod.mute false",
+    "assert_perm Newbie sunrise.mod.warn false",
+    "assert_perm Newbie sunrise.mod.kick false",
+    "assert_perm Newbie sunrise.mod.history false",
+    "assert_perm Newbie sunrise.mod.admin false",
+    "grant_perm Newbie sunrise.mod.admin",
+    "assert_perm Newbie sunrise.mod.admin true",
+    "cmd Newbie /warn Griefer adminnudge",
+    "assert_msg Warned Griefer by Newbie: adminnudge",
+    "deny_perm Newbie sunrise.mod.admin",
+    "assert_perm Newbie sunrise.mod.admin false",
+    "assert_no_msg Banned Griefer",
+    "assert_no_msg Muted Griefer",
+    "assert_no_msg Kicked Griefer",
+    "quit Newbie",
+    "quit Griefer",
+]
+
+[[cases]]
+name = "console_and_duration_validation"
+actions = [
+    "console_cmd /ban ConsoleBad",
+    "assert_msg Banned ConsoleBad by CONSOLE: No reason given",
+    "console_cmd /tempban TempTarget 30m timeout",
+    "assert_msg Banned TempTarget for 30m by CONSOLE: timeout",
+    "console_cmd /history ConsoleBad",
+    "assert_msg 1 entries",
+    "reload",
+    "console_cmd /history ConsoleBad",
+    "assert_msg 1 entries",
+    "console_cmd /unban ConsoleBad",
+    "assert_msg Unbanned ConsoleBad by CONSOLE: No reason given",
+]

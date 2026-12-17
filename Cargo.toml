@@ -1,0 +1,20 @@
+[package]
+name = "sunrise-moderation"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "PolyForm-Shield-1.0.0"
+description = "Clean-room LiteBans-compatible moderation plugin for Sunrise"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[workspace]
+
+[dependencies]
+sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v8.1.2" }
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
