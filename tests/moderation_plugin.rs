@@ -8,7 +8,6 @@ use sunrise_moderation::{
 };
 use sunrise_plugin_sdk::actor::{CommandActor, VecMessageSink};
 use sunrise_plugin_sdk::component::Component;
-use sunrise_plugin_sdk::config::ConfigStore;
 use sunrise_plugin_sdk::event::dispatch_event_observe;
 use sunrise_plugin_sdk::events::player::{AsyncPlayerPreLoginEvent, LoginResult, PlayerQuitEvent};
 use sunrise_plugin_sdk::identity::{PlayerId, PlayerRef, WorldId};
@@ -18,8 +17,6 @@ use sunrise_plugin_sdk::permission::{MapPermissionProvider, Tristate};
 use sunrise_plugin_sdk::player::MockPlayer;
 use sunrise_plugin_sdk::plugin::CommandResult;
 use sunrise_plugin_sdk::spatial::Location;
-
-const STATE_KEY: &str = "sunrise-moderation/state.dat";
 
 fn dispatch(
     host: &mut LiveServerHost,
@@ -39,7 +36,9 @@ fn actor(id: PlayerId, name: &str, location: Location) -> CommandActor {
 
 #[test]
 fn lifecycle_permission_gating_events_and_persistence() {
+    let data_dir = tempfile::tempdir().unwrap_or_else(|err| panic!("{err}"));
     let mut host = LiveServerHost::new();
+    host.server_mut().set_data_dir(data_dir.path());
     host.server_mut()
         .set_permission_provider(Box::new(MapPermissionProvider::new()));
     let world = match WorldId::new("overworld") {
@@ -144,29 +143,18 @@ fn lifecycle_permission_gating_events_and_persistence() {
         quit_message: None,
     };
     assert!(dispatch_event_observe(&mut host, &mut quit).is_ok());
-    let raw_before_disable = host.server().config().load_raw(STATE_KEY);
-    assert!(
-        matches!(raw_before_disable, Ok(Some(_))),
-        "{raw_before_disable:?}"
-    );
+    let database = data_dir
+        .path()
+        .join("sunrise-moderation")
+        .join("moderation.db");
+    assert!(database.exists(), "SQLite database should exist after quit");
 
     assert!(manager.disable_plugin(PLUGIN_NAME, &mut host).is_ok());
     assert_eq!(manager.state(PLUGIN_NAME), Some(&PluginState::Disabled));
-    let raw = host.server().config().load_raw(STATE_KEY);
-    let Some(raw) = raw.ok().flatten() else {
-        panic!("state was not persisted on disable");
-    };
-    assert!(raw.contains("Griefer"), "{raw}");
-    assert!(raw.contains("repeat%20offense"), "{raw}");
+    assert!(database.exists());
 
     let mut host2 = LiveServerHost::new();
-    assert!(
-        host2
-            .server_mut()
-            .config_mut()
-            .save_raw(STATE_KEY, &raw)
-            .is_ok()
-    );
+    host2.server_mut().set_data_dir(data_dir.path());
     let mut manager2 = PluginManager::new();
     assert!(
         manager2
@@ -185,7 +173,9 @@ fn lifecycle_permission_gating_events_and_persistence() {
 
 #[test]
 fn console_is_always_allowed_and_tempban_requires_duration() {
+    let data_dir = tempfile::tempdir().unwrap_or_else(|err| panic!("{err}"));
     let mut host = LiveServerHost::new();
+    host.server_mut().set_data_dir(data_dir.path());
     let mut manager = PluginManager::new();
     assert!(
         manager

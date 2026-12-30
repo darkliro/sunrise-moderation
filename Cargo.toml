@@ -13,7 +13,11 @@ crate-type = ["cdylib", "rlib"]
 [workspace]
 
 [dependencies]
-sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v8.1.2" }
+sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v8.2.0" }
+rusqlite = { version = "0.41", default-features = false, features = ["bundled"] }
+
+[dev-dependencies]
+tempfile = "3"
 
 [lints.clippy]
 unwrap_used = "deny"

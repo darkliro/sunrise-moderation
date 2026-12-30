@@ -6,6 +6,7 @@ use sunrise_plugin_sdk::identity::PlayerId;
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum PunishmentKind {
     Ban,
+    IpBan,
     Mute,
     Warn,
     Kick,
@@ -16,6 +17,7 @@ impl PunishmentKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Ban => "ban",
+            Self::IpBan => "ipban",
             Self::Mute => "mute",
             Self::Warn => "warn",
             Self::Kick => "kick",
@@ -26,6 +28,7 @@ impl PunishmentKind {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "ban" => Some(Self::Ban),
+            "ipban" | "banip" | "ip-ban" => Some(Self::IpBan),
             "mute" => Some(Self::Mute),
             "warn" => Some(Self::Warn),
             "kick" => Some(Self::Kick),
@@ -36,7 +39,7 @@ impl PunishmentKind {
     /// Only bans and mutes are active restrictions; warns and kicks are history entries.
     #[must_use]
     pub const fn is_restriction(self) -> bool {
-        matches!(self, Self::Ban | Self::Mute)
+        matches!(self, Self::Ban | Self::IpBan | Self::Mute)
     }
 }
 

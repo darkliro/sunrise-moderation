@@ -1,7 +1,10 @@
 //! Command parsing and execution for moderation commands.
 
+use std::path::Path;
+
 use crate::engine::ModerationService;
 use crate::model::{Punishment, PunishmentKind, Target, format_duration, parse_duration};
+use crate::storage::LiteBansImportStats;
 
 pub const DEFAULT_REASON: &str = "No reason given";
 
@@ -9,8 +12,20 @@ pub const DEFAULT_REASON: &str = "No reason given";
 pub trait CommandHost {
     fn resolve_target(&mut self, query: &str) -> Target;
     fn kick_online(&mut self, target: &Target, message: &str) -> bool;
+    fn kick_ip(&mut self, _ip: &str, _message: &str) -> usize {
+        0
+    }
     fn broadcast(&mut self, message: &str);
     fn persist(&mut self, service: &ModerationService) -> Result<(), String>;
+    fn import_litebans(
+        &mut self,
+        service: &ModerationService,
+        source: &Path,
+    ) -> Result<LiteBansImportStats, String> {
+        let _ = service;
+        let _ = source;
+        Err("LiteBans import is not supported by this host".to_owned())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,6 +84,25 @@ pub fn dispatch(
             now_ms,
         ),
         "unban" => cmd_revoke(PunishmentKind::Ban, service, args, actor, host, now_ms),
+        "banip" => cmd_restriction(
+            PunishmentKind::IpBan,
+            false,
+            service,
+            args,
+            actor,
+            host,
+            now_ms,
+        ),
+        "tempbanip" => cmd_restriction(
+            PunishmentKind::IpBan,
+            true,
+            service,
+            args,
+            actor,
+            host,
+            now_ms,
+        ),
+        "unbanip" => cmd_revoke(PunishmentKind::IpBan, service, args, actor, host, now_ms),
         "mute" => cmd_restriction(
             PunishmentKind::Mute,
             false,
@@ -91,6 +125,8 @@ pub fn dispatch(
         "warn" => cmd_warn(service, args, actor, host, now_ms),
         "kick" => cmd_kick(service, args, actor, host, now_ms),
         "history" => cmd_history(service, args, now_ms),
+        "moderation" => cmd_moderation(service, args, host),
+        "importlitebans" => cmd_import_litebans(service, args, host),
         other => Err(format!("Unknown moderation command '{other}'.")),
     };
     finish(service, host, outcome)
@@ -124,7 +160,7 @@ fn join_reason(args: &[String]) -> String {
 
 fn past_tense(kind: PunishmentKind) -> &'static str {
     match kind {
-        PunishmentKind::Ban => "Banned",
+        PunishmentKind::Ban | PunishmentKind::IpBan => "Banned",
         PunishmentKind::Mute => "Muted",
         PunishmentKind::Warn => "Warned",
         PunishmentKind::Kick => "Kicked",
@@ -132,11 +168,20 @@ fn past_tense(kind: PunishmentKind) -> &'static str {
 }
 
 fn restriction_usage(kind: PunishmentKind, temporary: bool) -> String {
-    match (kind, temporary) {
-        (PunishmentKind::Ban, false) => "Usage: /ban <player> [reason]".to_owned(),
-        (PunishmentKind::Ban, true) => "Usage: /tempban <player> <duration> [reason]".to_owned(),
-        (PunishmentKind::Mute, false) => "Usage: /mute <player> [reason]".to_owned(),
-        _ => "Usage: /tempmute <player> <duration> [reason]".to_owned(),
+    match kind {
+        PunishmentKind::Ban if temporary => {
+            "Usage: /tempban <player> <duration> [reason]".to_owned()
+        }
+        PunishmentKind::Ban => "Usage: /ban <player> [reason]".to_owned(),
+        PunishmentKind::IpBan if temporary => {
+            "Usage: /tempbanip <ip> <duration> [reason]".to_owned()
+        }
+        PunishmentKind::IpBan => "Usage: /banip <ip> [reason]".to_owned(),
+        PunishmentKind::Mute if temporary => {
+            "Usage: /tempmute <player> <duration> [reason]".to_owned()
+        }
+        PunishmentKind::Mute => "Usage: /mute <player> [reason]".to_owned(),
+        PunishmentKind::Warn | PunishmentKind::Kick => "Usage: /warn <player> [reason]".to_owned(),
     }
 }
 
@@ -166,7 +211,11 @@ fn cmd_restriction(
         (None, 1)
     };
     let reason = join_reason(args.get(reason_start..).unwrap_or(&[]));
-    let target = host.resolve_target(query);
+    let target = if kind == PunishmentKind::IpBan {
+        Target::new(query)
+    } else {
+        host.resolve_target(query)
+    };
     let _punishment = service.punish(kind, target.clone(), actor, &reason, now_ms, duration_ms)?;
     let verb = past_tense(kind);
     let message = match (temporary, duration_ms) {
@@ -177,9 +226,16 @@ fn cmd_restriction(
         ),
         _ => format!("{verb} {} by {actor}: {reason}", target.name),
     };
-    if kind == PunishmentKind::Ban {
-        let kick_message = format!("Banned: {reason}");
-        let _kicked = host.kick_online(&target, &kick_message);
+    match kind {
+        PunishmentKind::Ban => {
+            let kick_message = format!("Banned: {reason}");
+            let _kicked = host.kick_online(&target, &kick_message);
+        }
+        PunishmentKind::IpBan => {
+            let kick_message = format!("IP banned: {reason}");
+            let _kicked = host.kick_ip(&target.name, &kick_message);
+        }
+        _ => {}
     }
     host.broadcast(&message);
     Ok((vec![message], true))
@@ -195,6 +251,7 @@ fn cmd_revoke(
 ) -> Outcome {
     let usage = match kind {
         PunishmentKind::Ban => "Usage: /unban <player> [reason]",
+        PunishmentKind::IpBan => "Usage: /unbanip <ip> [reason]",
         _ => "Usage: /unmute <player> [reason]",
     };
     let Some(raw_target) = args.first() else {
@@ -207,7 +264,7 @@ fn cmd_revoke(
     let reason = join_reason(args.get(1..).unwrap_or(&[]));
     let count = service.revoke(kind, query, actor, &reason, now_ms)?;
     let verb = match kind {
-        PunishmentKind::Ban => "Unbanned",
+        PunishmentKind::Ban | PunishmentKind::IpBan => "Unbanned",
         _ => "Unmuted",
     };
     let message = if count > 1 {
@@ -288,6 +345,52 @@ fn cmd_history(service: &ModerationService, args: &[String], now_ms: u64) -> Out
         messages.push(format_history_entry(entry, now_ms));
     }
     Ok((messages, false))
+}
+
+fn cmd_moderation(
+    service: &ModerationService,
+    args: &[String],
+    host: &mut dyn CommandHost,
+) -> Outcome {
+    let Some(action) = args.first() else {
+        return Err("Usage: /moderation import <path>".to_owned());
+    };
+    match action.to_ascii_lowercase().as_str() {
+        "import" => {
+            if args.len() < 2 {
+                return Err("Usage: /moderation import <path>".to_owned());
+            }
+            let path = args[1..].join(" ");
+            import_and_report(service, &path, host)
+        }
+        other => Err(format!("Unknown moderation admin action '{other}'.")),
+    }
+}
+
+fn cmd_import_litebans(
+    service: &ModerationService,
+    args: &[String],
+    host: &mut dyn CommandHost,
+) -> Outcome {
+    if args.is_empty() {
+        return Err("Usage: /importlitebans <path>".to_owned());
+    }
+    let path = args.join(" ");
+    import_and_report(service, &path, host)
+}
+
+fn import_and_report(
+    service: &ModerationService,
+    path: &str,
+    host: &mut dyn CommandHost,
+) -> Outcome {
+    let stats = host.import_litebans(service, Path::new(path))?;
+    let message = format!(
+        "Imported LiteBans data: {} bans ({} IP), {} mutes, {} warnings, {} kicks.",
+        stats.bans, stats.ip_bans, stats.mutes, stats.warnings, stats.kicks
+    );
+    host.broadcast(&message);
+    Ok((vec![message], false))
 }
 
 fn format_history_entry(punishment: &Punishment, now_ms: u64) -> String {

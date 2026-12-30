@@ -1,14 +1,15 @@
 //! Thread-safe moderation engine backing the exported [`ModerationService`].
 
+use std::path::{Path, PathBuf};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sunrise_plugin_sdk::config::ConfigStore;
-use sunrise_plugin_sdk::error::SdkResult;
+use sunrise_plugin_sdk::error::{SdkError, SdkResult};
 use sunrise_plugin_sdk::identity::PlayerId;
 
 use crate::model::{ModerationState, Punishment, PunishmentKind, Target};
-use crate::storage;
+use crate::storage::{self, LiteBansImportStats};
 
 /// Current wall-clock time in epoch milliseconds.
 #[must_use]
@@ -22,7 +23,7 @@ pub fn now_ms() -> u64 {
 
 fn restriction_verb(kind: PunishmentKind) -> &'static str {
     match kind {
-        PunishmentKind::Ban => "banned",
+        PunishmentKind::Ban | PunishmentKind::IpBan => "banned",
         PunishmentKind::Mute => "muted",
         PunishmentKind::Warn => "warned",
         PunishmentKind::Kick => "kicked",
@@ -32,6 +33,7 @@ fn restriction_verb(kind: PunishmentKind) -> &'static str {
 /// Shared moderation service registered in the SDK `ServiceRegistry`.
 pub struct ModerationService {
     state: RwLock<ModerationState>,
+    db_path: RwLock<Option<PathBuf>>,
 }
 
 impl ModerationService {
@@ -42,6 +44,7 @@ impl ModerationService {
                 next_id: 1,
                 punishments: Vec::new(),
             }),
+            db_path: RwLock::new(None),
         }
     }
 
@@ -53,6 +56,7 @@ impl ModerationService {
         }
         Self {
             state: RwLock::new(state),
+            db_path: RwLock::new(None),
         }
     }
 
@@ -82,15 +86,54 @@ impl ModerationService {
         *self.write() = state;
     }
 
+    fn configured_db_path(&self) -> Option<PathBuf> {
+        match self.db_path.read() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    pub fn database_path(&self) -> Option<PathBuf> {
+        self.configured_db_path()
+    }
+
     pub fn load_from(&self, config: &dyn ConfigStore) -> SdkResult<()> {
         let state = storage::load_state(config)?;
         self.replace_state(state);
         Ok(())
     }
 
+    /// Open `<dir>/moderation.db` in WAL mode, run migrations, and load state.
+    pub fn load_from_dir(&self, dir: &Path) -> SdkResult<()> {
+        let canonical = storage::ensure_confined_data_dir(dir).map_err(SdkError::ConfigError)?;
+        let db_path = canonical.join(storage::DATABASE_FILE);
+        storage::initialize_db(&db_path).map_err(SdkError::ConfigError)?;
+        let state = storage::load_state_from_db(&db_path).map_err(SdkError::ConfigError)?;
+        self.replace_state(state);
+        match self.db_path.write() {
+            Ok(mut guard) => *guard = Some(db_path),
+            Err(poisoned) => *poisoned.into_inner() = Some(db_path),
+        }
+        Ok(())
+    }
+
     pub fn persist(&self, config: &dyn ConfigStore) -> SdkResult<()> {
         let snapshot = self.snapshot();
-        storage::save_state(config, &snapshot)
+        if let Some(db_path) = self.configured_db_path() {
+            storage::save_state_to_db(&db_path, &snapshot).map_err(SdkError::ConfigError)
+        } else {
+            storage::save_state(config, &snapshot)
+        }
+    }
+
+    pub fn import_litebans(&self, source: &Path) -> Result<LiteBansImportStats, String> {
+        let Some(db_path) = self.configured_db_path() else {
+            return Err("moderation database is not open".to_owned());
+        };
+        let stats = storage::import_litebans_db(source, &db_path)?;
+        let state = storage::load_state_from_db(&db_path)?;
+        self.replace_state(state);
+        Ok(stats)
     }
 
     /// Record any punishment kind, enforcing that an active restriction is not duplicated.
@@ -220,6 +263,34 @@ impl ModerationService {
         self.punish(PunishmentKind::Kick, target, actor, reason, now_ms, None)
     }
 
+    pub fn ban_ip(
+        &self,
+        target: Target,
+        actor: &str,
+        reason: &str,
+        now_ms: u64,
+    ) -> Result<Punishment, String> {
+        self.punish(PunishmentKind::IpBan, target, actor, reason, now_ms, None)
+    }
+
+    pub fn tempban_ip(
+        &self,
+        target: Target,
+        actor: &str,
+        reason: &str,
+        now_ms: u64,
+        duration_ms: u64,
+    ) -> Result<Punishment, String> {
+        self.punish(
+            PunishmentKind::IpBan,
+            target,
+            actor,
+            reason,
+            now_ms,
+            Some(duration_ms),
+        )
+    }
+
     pub fn revoke(
         &self,
         kind: PunishmentKind,
@@ -261,6 +332,16 @@ impl ModerationService {
         self.revoke(PunishmentKind::Ban, query, actor, reason, now_ms)
     }
 
+    pub fn unban_ip(
+        &self,
+        query: &str,
+        actor: &str,
+        reason: &str,
+        now_ms: u64,
+    ) -> Result<usize, String> {
+        self.revoke(PunishmentKind::IpBan, query, actor, reason, now_ms)
+    }
+
     pub fn unmute(
         &self,
         query: &str,
@@ -275,6 +356,13 @@ impl ModerationService {
     pub fn active_ban_at(&self, query: &str, now_ms: u64) -> Option<Punishment> {
         self.read()
             .active_for_query(PunishmentKind::Ban, query, now_ms)
+            .cloned()
+    }
+
+    #[must_use]
+    pub fn active_ip_ban_at(&self, ip: &str, now_ms: u64) -> Option<Punishment> {
+        self.read()
+            .active_for_query(PunishmentKind::IpBan, ip, now_ms)
             .cloned()
     }
 
@@ -327,6 +415,16 @@ impl ModerationService {
     #[must_use]
     pub fn is_muted_at(&self, query: &str, now_ms: u64) -> bool {
         self.active_mute_at(query, now_ms).is_some()
+    }
+
+    #[must_use]
+    pub fn is_ip_banned(&self, ip: &str) -> bool {
+        self.active_ip_ban_at(ip, now_ms()).is_some()
+    }
+
+    #[must_use]
+    pub fn is_ip_banned_at(&self, ip: &str, now_ms: u64) -> bool {
+        self.active_ip_ban_at(ip, now_ms).is_some()
     }
 
     #[must_use]

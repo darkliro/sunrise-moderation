@@ -1,11 +1,12 @@
 #![forbid(unsafe_code)]
-//! sunrise-moderation - clean-room LiteBans-compatible moderation plugin for Sunrise SDK 8.1.2.
+//! sunrise-moderation - clean-room LiteBans-compatible moderation plugin for Sunrise SDK 8.2.0.
 
 pub mod commands;
 pub mod engine;
 pub mod model;
 pub mod storage;
 
+use std::path::Path;
 use std::sync::Arc;
 
 use sunrise_plugin_sdk::actor::{CommandActor, MessageSink};
@@ -14,7 +15,9 @@ use sunrise_plugin_sdk::command::{ArgSpec, CommandContext, CommandSpec};
 use sunrise_plugin_sdk::component::Component;
 use sunrise_plugin_sdk::config::ScopedConfigStore;
 use sunrise_plugin_sdk::event::EventPriority;
-use sunrise_plugin_sdk::events::player::{AsyncPlayerPreLoginEvent, LoginResult, PlayerQuitEvent};
+use sunrise_plugin_sdk::events::player::{
+    AsyncChatEvent, AsyncPlayerPreLoginEvent, LoginResult, PlayerJoinEvent, PlayerQuitEvent,
+};
 use sunrise_plugin_sdk::identity::PlayerId;
 use sunrise_plugin_sdk::manager::{Plugin, PluginContext};
 use sunrise_plugin_sdk::plugin::{ApiVersion, CommandResult, PluginMeta};
@@ -25,7 +28,7 @@ pub use engine::{ModerationService, now_ms};
 pub use model::{
     ModerationState, Punishment, PunishmentKind, Target, format_duration, parse_duration,
 };
-pub use storage::{load_state, parse_state, save_state, serialize_state};
+pub use storage::{LiteBansImportStats, load_state, parse_state, save_state, serialize_state};
 
 pub const PLUGIN_NAME: &str = "sunrise-moderation";
 pub const BAN_PERMISSION: &str = "sunrise.mod.ban";
@@ -111,6 +114,44 @@ impl CommandHost for ServerCommandHost<'_> {
     fn persist(&mut self, service: &ModerationService) -> Result<(), String> {
         let config = ScopedConfigStore::new(self.server.config(), PLUGIN_NAME);
         service.persist(&config).map_err(|err| err.to_string())
+    }
+
+    fn kick_ip(&mut self, ip: &str, message: &str) -> usize {
+        let online_ids: Vec<PlayerId> = self
+            .server
+            .online_players()
+            .into_iter()
+            .map(|player| player.id)
+            .collect();
+        let mut targets = Vec::new();
+        for id in online_ids {
+            let mut matches = false;
+            self.server.with_player(id, &mut |online| {
+                matches = online
+                    .ip_address()
+                    .is_some_and(|candidate| candidate.eq_ignore_ascii_case(ip));
+            });
+            if matches {
+                targets.push(id);
+            }
+        }
+        let component = Component::text(message);
+        let mut kicked = 0usize;
+        for id in targets {
+            self.server.with_player(id, &mut |online| {
+                online.kick(&component);
+                kicked += 1;
+            });
+        }
+        kicked
+    }
+
+    fn import_litebans(
+        &mut self,
+        service: &ModerationService,
+        source: &Path,
+    ) -> Result<LiteBansImportStats, String> {
+        service.import_litebans(source)
     }
 }
 
@@ -211,15 +252,13 @@ impl Plugin for SunriseModerationPlugin {
     }
 
     fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
-        {
-            let config = ctx.config();
-            if let Err(err) = self.service.load_from(&config) {
-                ctx.logger().error(
-                    PLUGIN_NAME,
-                    &format!("failed to load moderation state: {err}"),
-                );
-                return Err(err);
-            }
+        let data_dir = ctx.data_dir();
+        if let Err(err) = self.service.load_from_dir(&data_dir) {
+            ctx.logger().error(
+                PLUGIN_NAME,
+                &format!("failed to load moderation state: {err}"),
+            );
+            return Err(err);
         }
         ctx.register_service(Arc::clone(&self.service))?;
 
@@ -231,6 +270,41 @@ impl Plugin for SunriseModerationPlugin {
                 event.result = LoginResult::KickBanned;
                 event.kick_message =
                     Component::text(format!("You are banned from this server: {}", ban.reason));
+            }
+        });
+
+        let chat_service = Arc::clone(&self.service);
+        ctx.subscribe::<AsyncChatEvent>(EventPriority::High, move |event, server| {
+            let mut name = String::new();
+            server.with_player(event.player, &mut |player| {
+                name = player.name().to_owned();
+            });
+            if let Some(mute) = chat_service.active_mute_player_at(event.player, &name, now_ms()) {
+                event.cancelled = true;
+                let message = Component::text(format!("You are muted: {}", mute.reason));
+                server.with_player(event.player, &mut |player| {
+                    player.send_component(&message);
+                });
+            }
+        });
+
+        let join_service = Arc::clone(&self.service);
+        ctx.subscribe::<PlayerJoinEvent>(EventPriority::Normal, move |event, server| {
+            let mut ip = None;
+            server.with_player(event.player, &mut |player| {
+                ip = player.ip_address().map(str::to_owned);
+            });
+            let Some(ip) = ip else {
+                return;
+            };
+            if let Some(ban) = join_service.active_ip_ban_at(&ip, now_ms()) {
+                let message = Component::text(format!(
+                    "Your IP is banned from this server: {}",
+                    ban.reason
+                ));
+                server.with_player(event.player, &mut |player| {
+                    player.kick(&message);
+                });
             }
         });
 
@@ -269,6 +343,33 @@ impl Plugin for SunriseModerationPlugin {
             "unban",
             "Revoke active bans for a player",
             "/unban <player> [reason]",
+            BAN_PERMISSION,
+            vec![player_arg(), reason_args()],
+        )?;
+        register_moderation_command(
+            ctx,
+            &self.service,
+            "banip",
+            "Permanently ban an IP address",
+            "/banip <ip> [reason]",
+            BAN_PERMISSION,
+            vec![player_arg(), reason_args()],
+        )?;
+        register_moderation_command(
+            ctx,
+            &self.service,
+            "tempbanip",
+            "Temporarily ban an IP address",
+            "/tempbanip <ip> <duration> [reason]",
+            BAN_PERMISSION,
+            vec![player_arg(), ArgSpec::optional("duration"), reason_args()],
+        )?;
+        register_moderation_command(
+            ctx,
+            &self.service,
+            "unbanip",
+            "Revoke active IP bans",
+            "/unbanip <ip> [reason]",
             BAN_PERMISSION,
             vec![player_arg(), reason_args()],
         )?;
@@ -326,6 +427,27 @@ impl Plugin for SunriseModerationPlugin {
             HISTORY_PERMISSION,
             vec![player_arg()],
         )?;
+        register_moderation_command(
+            ctx,
+            &self.service,
+            "moderation",
+            "Moderation administration commands",
+            "/moderation import <path>",
+            ADMIN_PERMISSION,
+            vec![
+                ArgSpec::optional("action"),
+                ArgSpec::optional("path").with_type(ArgumentType::GreedyString),
+            ],
+        )?;
+        register_moderation_command(
+            ctx,
+            &self.service,
+            "importlitebans",
+            "Import bans, mutes, warnings and kicks from a LiteBans SQLite database",
+            "/importlitebans <path>",
+            ADMIN_PERMISSION,
+            vec![ArgSpec::optional("path").with_type(ArgumentType::GreedyString)],
+        )?;
 
         ctx.logger().info(PLUGIN_NAME, "enabled");
         Ok(())
@@ -354,7 +476,12 @@ mod tests {
 
     #[test]
     fn enable_and_disable_round_trip() {
+        let data_dir = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(err) => panic!("{err}"),
+        };
         let mut host = LiveServerHost::new();
+        host.server_mut().set_data_dir(data_dir.path());
         let mut manager = PluginManager::new();
         assert!(
             manager
